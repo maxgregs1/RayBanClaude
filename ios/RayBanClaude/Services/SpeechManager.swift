@@ -127,6 +127,8 @@ final class SpeechManager: NSObject, ObservableObject {
     var onSpeechFinished: (() -> Void)?
     /// Short diagnostic note when the PC's voice audio could not be used (shown in the transcript)
     var onVoiceNote: ((String) -> Void)?
+    /// Microphone or recognition problem in plain words (shown in the transcript)
+    var onMicNote: ((String) -> Void)?
     /// Command listening ended without a command (error, timeout, nothing said)
     var onListeningStopped: ((String?) -> Void)?
 
@@ -138,7 +140,8 @@ final class SpeechManager: NSObject, ObservableObject {
     private var recognitionTask: SFSpeechRecognitionTask?
     /// Recording runs continuously (also with the iPhone locked) – only the recognition switches.
     /// It used to be stopped after every sentence; in the background iOS then won't let it restart.
-    private let audioEngine = AVAudioEngine()
+    /// Replaced by a fresh engine after every route change – an existing one keeps the old microphone format.
+    private var audioEngine = AVAudioEngine()
     private let sink = RecognitionSink()
     private var tapInstalled = false
     private var languageCode: String = ClaudeConfig.defaultLanguage
@@ -158,6 +161,15 @@ final class SpeechManager: NSObject, ObservableObject {
     private var generation = 0
     private var standbyRetries = 0
 
+    /// Checks shortly after the start whether sound arrives at all
+    private var micCheckTimer: Timer?
+    private var commandTimeout: TimeInterval?
+    private var routeRestarts = 0
+    /// The glasses need a moment to switch their microphone on (HFP)
+    private let routeSettleDelay: TimeInterval = 0.6
+    private let micCheckDelay: TimeInterval = 4
+    private let maxRouteRestarts = 4
+
     /// Restart standby regularly: recognition via Apple's servers is limited to about a minute;
     /// on-device the limit doesn't apply – then less often (otherwise the text grows endlessly, and in the
     /// background every restart is more likely to fail)
@@ -171,8 +183,12 @@ final class SpeechManager: NSObject, ObservableObject {
         appleSynthesizer.delegate = self
         setLanguage(languageCode)
         // Glasses connected/disconnected, phone call, etc.: the input format changes, the recording must be set up again
-        NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: audioEngine, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.engineConfigurationChanged() }
+        NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] notification in
+            let source = (notification.object as? AVAudioEngine).map { ObjectIdentifier($0) }
+            Task { @MainActor in
+                guard let self, source == ObjectIdentifier(self.audioEngine) else { return } // only our current engine
+                self.engineConfigurationChanged()
+            }
         }
     }
 
@@ -242,6 +258,8 @@ final class SpeechManager: NSObject, ObservableObject {
         viaWakeWord = false
         transcribedText = ""
         listenMode = mode
+        commandTimeout = noSpeechTimeout
+        startMicCheck(session: session)
 
         if mode == .standby {
             let interval = request.requiresOnDeviceRecognition ? onDeviceStandbyRefreshInterval : standbyRefreshInterval
@@ -258,11 +276,14 @@ final class SpeechManager: NSObject, ObservableObject {
         recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
             let text = result?.bestTranscription.formattedString
             let isFinal = result?.isFinal ?? false
-            let failed = error != nil
+            let failure = (error as NSError?).map { RecognitionFailure(domain: $0.domain, code: $0.code, text: $0.localizedDescription) }
             Task { @MainActor [weak self] in
                 guard let self, self.generation == session, self.listenMode != nil else { return }
                 if let text { self.handleTranscript(text, isFinal: isFinal) }
-                if failed && !self.pauseHandled { self.handleRecognitionEnd() }
+                if let failure, !self.pauseHandled {
+                    self.report(failure)
+                    self.handleRecognitionEnd()
+                }
             }
         }
     }
@@ -275,6 +296,8 @@ final class SpeechManager: NSObject, ObservableObject {
         noSpeechTimer = nil
         standbyRefreshTimer?.invalidate()
         standbyRefreshTimer = nil
+        micCheckTimer?.invalidate()
+        micCheckTimer = nil
         sink.set(nil) // recording continues but no longer goes to any recognition
         recognitionRequest?.endAudio()
         recognitionRequest = nil
@@ -296,7 +319,8 @@ final class SpeechManager: NSObject, ObservableObject {
             guard format.channelCount > 0, format.sampleRate > 0 else {
                 throw SpeechError.inputNotReady
             }
-            inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { [sink] buffer, _ in
+            // nil = the format the microphone really delivers (a fixed one can be out of date after a route change)
+            inputNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { [sink] buffer, _ in
                 sink.append(buffer)
             }
             tapInstalled = true
@@ -320,22 +344,119 @@ final class SpeechManager: NSObject, ObservableObject {
     /// Route or format changed – set up recording again and continue where we left off
     private func engineConfigurationChanged() {
         let mode = listenMode
+        let nothingHeardYet = transcribedText.isEmpty
+        renewEngine()
+        guard let mode else { return }
+        // Switching to the glasses microphone changes the format right after the start. Listening used to end
+        // silently here – now it starts again as soon as the route has settled.
+        if mode == .standby || nothingHeardYet, routeRestarts < maxRouteRestarts {
+            routeRestarts += 1
+            restartListening(mode: mode)
+        } else {
+            handleRecognitionEnd()
+        }
+    }
+
+    private func renewEngine() {
         if tapInstalled {
             audioEngine.inputNode.removeTap(onBus: 0)
             tapInstalled = false
         }
         if audioEngine.isRunning { audioEngine.stop() }
-        switch mode {
-        case .standby: enterStandby()
-        case .command: handleRecognitionEnd()
-        case nil: break
+        audioEngine = AVAudioEngine()
+    }
+
+    /// Same listening mode again after a short pause – unless something else was started in the meantime
+    private func restartListening(mode: ListenMode) {
+        let timeout = commandTimeout
+        stopListening()
+        let session = generation
+        DispatchQueue.main.asyncAfter(deadline: .now() + routeSettleDelay) { [weak self] in
+            guard let self, self.generation == session, self.listenMode == nil, !self.isSpeaking else { return }
+            if mode == .standby {
+                self.enterStandby()
+                return
+            }
+            do {
+                try self.startListening(mode: .command, noSpeechTimeout: timeout)
+            } catch {
+                self.onMicNote?("Microphone could not be started: \(error.localizedDescription) (\(AudioSessionManager.shared.diagnosticLabel))")
+                self.onListeningStopped?(nil)
+            }
         }
+    }
+
+    // MARK: Microphone check
+
+    private func startMicCheck(session: Int) {
+        micCheckTimer?.invalidate()
+        micCheckTimer = Timer.scheduledTimer(withTimeInterval: micCheckDelay, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.generation == session, let mode = self.listenMode else { return }
+                self.checkMicrophone(mode: mode, session: session)
+            }
+        }
+    }
+
+    /// No sound from the microphone → try the next way (glasses differently, then the iPhone microphone)
+    private func checkMicrophone(mode: ListenMode, session: Int) {
+        let level = sink.level()
+        // Started with the button: the user is talking right now, so complete silence is an error too.
+        // Otherwise a quiet room is normal and only missing audio data counts.
+        let userIsTalking = mode == .command && commandTimeout == nil && !viaWakeWord
+        let silent = level.buffers == 0 || (userIsTalking && level.peak < 0.00001)
+        let audio = AudioSessionManager.shared
+
+        guard silent else {
+            routeRestarts = 0
+            guard userIsTalking, transcribedText.isEmpty else { return }
+            // Sound arrives but no words: wait a little longer, then say so
+            micCheckTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: false) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.generation == session, self.listenMode == .command, self.transcribedText.isEmpty else { return }
+                    let now = self.sink.level()
+                    self.onMicNote?("The microphone delivers sound (level \(Self.decibels(now.peak)) dB), but no words were recognized. Language: \(self.languageCode). \(AudioSessionManager.shared.diagnosticLabel)")
+                }
+            }
+            return
+        }
+
+        let problem = level.buffers == 0 ? "no audio data" : "only silence"
+        guard let next = audio.strategy.next else {
+            onMicNote?("No sound from any microphone (\(problem)). \(audio.diagnosticLabel)")
+            if mode == .command {
+                stopListening()
+                onListeningStopped?(nil)
+            }
+            return
+        }
+        onMicNote?("\(audio.strategy.label): \(problem). Trying \(next.label) – please speak again. \(audio.diagnosticLabel)")
+        audio.strategy = next
+        routeRestarts = 0
+        renewEngine()
+        restartListening(mode: mode)
+    }
+
+    private static func decibels(_ peak: Float) -> Int {
+        peak > 0 ? Int(20 * log10(peak)) : -160
+    }
+
+    /// Recognition errors used to disappear without a word
+    private func report(_ failure: RecognitionFailure) {
+        // 1110 = nothing said, 216/301 = cancelled by the app itself
+        let harmless = failure.domain == "kAFAssistantErrorDomain" && [216, 1110].contains(failure.code)
+            || failure.domain == "kLSRErrorDomain" && failure.code == 301
+        guard !harmless, listenMode == .command || standbyRetries == 3 else { return }
+        let dictationOff = failure.domain == "kLSRErrorDomain" && [102, 201].contains(failure.code)
+        let hint = dictationOff ? " Turn on iPhone Settings → General → Keyboard → Enable Dictation." : ""
+        onMicNote?("Speech recognition stopped: \(failure.text) (\(failure.domain) \(failure.code)).\(hint)")
     }
 
     private func handleTranscript(_ text: String, isFinal: Bool) {
         switch listenMode {
         case .standby:
             standbyRetries = 0
+            routeRestarts = 0
             // Nothing is shown in standby – only listening for the wake word
             guard let command = WakeWord.command(in: text) else { return }
             listenMode = .command
@@ -499,20 +620,47 @@ extension SpeechManager: AVSpeechSynthesizerDelegate {
     }
 }
 
+struct RecognitionFailure: Sendable {
+    let domain: String
+    let code: Int
+    let text: String
+}
+
 /// Passes the audio buffers of the continuous recording on to the currently active recognition.
 /// Called from the audio thread – hence a lock instead of the main actor.
 final class RecognitionSink: @unchecked Sendable {
     private let lock = NSLock()
     private var request: SFSpeechAudioBufferRecognitionRequest?
+    private var buffers = 0
+    private var peak: Float = 0
 
     func set(_ request: SFSpeechAudioBufferRecognitionRequest?) {
         lock.lock()
         self.request = request
+        buffers = 0
+        peak = 0
         lock.unlock()
     }
 
-    func append(_ buffer: AVAudioPCMBuffer) {
+    /// What has arrived since listening started: number of buffers and loudest sample (0…1)
+    func level() -> (buffers: Int, peak: Float) {
         lock.lock()
+        defer { lock.unlock() }
+        return (buffers, peak)
+    }
+
+    private static func peak(of buffer: AVAudioPCMBuffer) -> Float {
+        guard let channel = buffer.floatChannelData?[0] else { return 1 } // other format: cannot be measured, counts as sound
+        var loudest: Float = 0
+        for index in 0..<Int(buffer.frameLength) { loudest = max(loudest, abs(channel[index])) }
+        return loudest
+    }
+
+    func append(_ buffer: AVAudioPCMBuffer) {
+        let loudest = Self.peak(of: buffer)
+        lock.lock()
+        if buffer.frameLength > 0 { buffers += 1 }
+        peak = max(peak, loudest)
         let current = request
         lock.unlock()
         current?.append(buffer)
